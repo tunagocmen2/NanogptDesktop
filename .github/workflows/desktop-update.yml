@@ -22,13 +22,13 @@ jobs:
       group: desktop-update-manifest
       cancel-in-progress: false
     steps:
-      - name: Verify the latest Windows asset and update only update.json
+      - name: Verify the latest Windows asset and publish update.json
         shell: python3 -I {0}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          import base64, json, os, re, subprocess, time
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile, time
 
           repo = 'tunagocmen2/NanogptDesktop'
           web = f'https://github.com/{repo}'
@@ -75,6 +75,21 @@ jobs:
           else:
               raise SystemExit('No matching stable release with a verified asset. Retry manually on main.')
 
+          data = (json.dumps(manifest, indent=2) + '\n').encode()
+          # Starting with v0.3.1, the manual checker uses the latest release's own
+          # manifest. Publish it if missing, never overwrite a mismatched asset.
+          if tuple(map(int, version.split('.'))) >= (0, 3, 1):
+              copies = [a for a in release['assets'] if a.get('name') == 'update.json']
+              if not copies:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      dest = pathlib.Path(tmp) / 'update.json'
+                      dest.write_bytes(data)
+                      subprocess.run(['gh', 'release', 'upload', tag, str(dest), '--repo', repo],
+                                     check=True, timeout=60)
+              elif (len(copies) != 1 or copies[0].get('state') != 'uploaded' or
+                      copies[0].get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest()):
+                  raise SystemExit('Release manifest differs from the verified Windows asset.')
+
           # Require the existing file. GitHub rejects the PUT if its blob SHA changed.
           file = api(path + '?ref=main')
           if (file.get('type') != 'file' or file.get('path') != 'update.json' or
@@ -87,6 +102,5 @@ jobs:
           if current == manifest or tuple(map(int, old.split('.'))) > tuple(map(int, version.split('.'))):
               print('Manifest already current or newer.')
           else:
-              data = (json.dumps(manifest, indent=2) + '\n').encode()
               api(path, dict(branch='main', sha=file['sha'], message=f'Update desktop manifest to {tag}',
                              content=base64.b64encode(data).decode()))
