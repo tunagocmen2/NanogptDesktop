@@ -22,7 +22,7 @@ jobs:
       group: desktop-update-manifest
       cancel-in-progress: false
     steps:
-      - name: Verify the latest Windows asset and publish update.json
+      - name: Verify Windows packages and publish their separate update channels
         shell: python3 -I {0}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,7 +32,6 @@ jobs:
 
           repo = 'tunagocmen2/NanogptDesktop'
           web = f'https://github.com/{repo}'
-          path = f'repos/{repo}/contents/update.json'
           stable = r'(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}'
 
           def api(endpoint, body=None):
@@ -46,61 +45,72 @@ jobs:
           if os.environ['GITHUB_EVENT_NAME'] == 'release' and not re.fullmatch('v' + stable, expected):
               raise SystemExit('Not a stable desktop version.')
 
-          # Latest, uploaded assets and their digests may become visible at different times.
-          for delay in (0, 3, 7, 15, 30):
-              time.sleep(delay)
-              try:
-                  release = api(f'repos/{repo}/releases/latest')
-              except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                  continue
-              tag = release.get('tag_name') or ''
-              if (expected and tag != expected) or not re.fullmatch('v' + stable, tag):
-                  continue
-              if (release.get('draft') is not False or release.get('prerelease') is not False or
-                      release.get('html_url') != f'{web}/releases/tag/{tag}'):
-                  raise SystemExit('Unexpected release source or status.')
-              version = tag[1:]
-              name = f'NanoGPT-Desktop-{version}-win-x64.exe'
-              matches = [a for a in (release.get('assets') or []) if a.get('name') == name]
-              if len(matches) != 1 or matches[0].get('state') != 'uploaded':
-                  continue
-              asset = matches[0]
-              if asset.get('browser_download_url') != f'{web}/releases/download/{tag}/{name}':
-                  raise SystemExit('Unexpected download URL.')
-              size = asset.get('size')
-              digest = re.fullmatch(r'sha256:([0-9a-f]{64})', asset.get('digest') or '')
-              if type(size) is int and 0 < size <= 512 * 1024 * 1024 and digest:
-                  manifest = dict(version=version, size=size, sha256=digest[1])
-                  break
-          else:
-              raise SystemExit('No matching stable release with a verified asset. Retry manually on main.')
+          def publish(product, filename):
+              # Latest, uploaded assets and their digests may become visible at different times.
+              for delay in (0, 3, 7, 15, 30):
+                  time.sleep(delay)
+                  try:
+                      release = api(f'repos/{repo}/releases/latest')
+                  except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                      continue
+                  tag = release.get('tag_name') or ''
+                  if (expected and tag != expected) or not re.fullmatch('v' + stable, tag):
+                      continue
+                  if (release.get('draft') is not False or release.get('prerelease') is not False or
+                          release.get('html_url') != f'{web}/releases/tag/{tag}'):
+                      raise SystemExit('Unexpected release source or status.')
+                  version = tag[1:]
+                  name = f'{product}-{version}-win-x64.exe'
+                  matches = [a for a in (release.get('assets') or []) if a.get('name') == name]
+                  if len(matches) != 1 or matches[0].get('state') != 'uploaded':
+                      continue
+                  asset = matches[0]
+                  if asset.get('browser_download_url') != f'{web}/releases/download/{tag}/{name}':
+                      raise SystemExit('Unexpected download URL.')
+                  size = asset.get('size')
+                  digest = re.fullmatch(r'sha256:([0-9a-f]{64})', asset.get('digest') or '')
+                  if type(size) is int and 0 < size <= 512 * 1024 * 1024 and digest:
+                      manifest = dict(version=version, size=size, sha256=digest[1])
+                      break
+              else:
+                  raise SystemExit('No matching stable release with a verified asset. Retry manually on main.')
 
-          data = (json.dumps(manifest, indent=2) + '\n').encode()
-          # Starting with v0.3.1, the manual checker uses the latest release's own
-          # manifest. Publish it if missing, never overwrite a mismatched asset.
-          if tuple(map(int, version.split('.'))) >= (0, 3, 1):
-              copies = [a for a in release['assets'] if a.get('name') == 'update.json']
-              if not copies:
-                  with tempfile.TemporaryDirectory() as tmp:
-                      dest = pathlib.Path(tmp) / 'update.json'
-                      dest.write_bytes(data)
-                      subprocess.run(['gh', 'release', 'upload', tag, str(dest), '--repo', repo],
-                                     check=True, timeout=60)
-              elif (len(copies) != 1 or copies[0].get('state') != 'uploaded' or
-                      copies[0].get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest()):
-                  raise SystemExit('Release manifest differs from the verified Windows asset.')
+              data = (json.dumps(manifest, indent=2) + '\n').encode()
+              # Starting with v0.3.1, the manual checker uses the latest release's own
+              # manifest. Publish it if missing, never overwrite a mismatched asset.
+              if tuple(map(int, version.split('.'))) >= (0, 3, 1):
+                  copies = [a for a in release['assets'] if a.get('name') == filename]
+                  if not copies:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          dest = pathlib.Path(tmp) / filename
+                          dest.write_bytes(data)
+                          subprocess.run(['gh', 'release', 'upload', tag, str(dest), '--repo', repo],
+                                        check=True, timeout=60)
+                  elif (len(copies) != 1 or copies[0].get('state') != 'uploaded' or
+                          copies[0].get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest()):
+                      raise SystemExit('Release manifest differs from the verified Windows asset.')
 
-          # Require the existing file. GitHub rejects the PUT if its blob SHA changed.
-          file = api(path + '?ref=main')
-          if (file.get('type') != 'file' or file.get('path') != 'update.json' or
-                  file.get('encoding') != 'base64' or not re.fullmatch('[0-9a-f]{40}', file['sha'])):
-              raise SystemExit('Expected update.json on main.')
-          current = json.loads(base64.b64decode(file['content']))
-          old = current['version']
-          if not re.fullmatch(stable, old):
-              raise SystemExit('Invalid existing version.')
-          if current == manifest or tuple(map(int, old.split('.'))) > tuple(map(int, version.split('.'))):
-              print('Manifest already current or newer.')
-          else:
-              api(path, dict(branch='main', sha=file['sha'], message=f'Update desktop manifest to {tag}',
-                             content=base64.b64encode(data).decode()))
+              # On the first installed release the new channel has no file yet.
+              path = f'repos/{repo}/contents/{filename}'
+              if filename == 'setup.json' and not any(
+                      item['path'] == filename for item in api(f'repos/{repo}/contents?ref=main')):
+                  api(path, dict(branch='main', message=f'Publish {filename} for {tag}',
+                                content=base64.b64encode(data).decode()))
+                  return
+              # Never overwrite concurrent changes.
+              file = api(path + '?ref=main')
+              if (file.get('type') != 'file' or file.get('path') != filename or
+                      file.get('encoding') != 'base64' or not re.fullmatch('[0-9a-f]{40}', file['sha'])):
+                  raise SystemExit(f'Expected {filename} on main.')
+              current = json.loads(base64.b64decode(file['content']))
+              old = current['version']
+              if not re.fullmatch(stable, old):
+                  raise SystemExit('Invalid existing version.')
+              if current == manifest or tuple(map(int, old.split('.'))) > tuple(map(int, version.split('.'))):
+                  print('Manifest already current or newer.')
+              else:
+                  api(path, dict(branch='main', sha=file['sha'], message=f'Update {filename} to {tag}',
+                                content=base64.b64encode(data).decode()))
+
+          publish('NanoGPT-Desktop', 'update.json')
+          publish('Evrazum-Setup', 'setup.json')
